@@ -1,0 +1,2 @@
+# LF in the repo so the workflow's bash and the Node build tool run correctly on Linux CI.
+* text=auto eol=lf

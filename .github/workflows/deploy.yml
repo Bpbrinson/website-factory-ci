@@ -1,0 +1,411 @@
+# Brinovax Website Factory — Reusable deploy workflow (workflow_call)
+#
+# This is the single source of truth for every client's CI/CD. Client repos hold
+# only a thin caller (.github/workflows/deploy.yml) that does `uses:` this file with
+# `secrets: inherit`. Update the pipeline here once and bump the tag; all clients
+# pick it up on their next run — no per-repo edits.
+#
+# Host this file (and tools/build/) in a dedicated repo, e.g. PUBLIC repo
+# `Bpbrinson/website-factory-ci`, at `.github/workflows/deploy.yml`, then tag it
+# (`v1`, `v1.1`, …). Public = no token needed to check out the build tool.
+#
+# What it does (identical to the old per-repo workflow, plus a production build):
+#   • Dev:  auto on push to main — validate → plan/apply TF → precompile + sync + invalidate
+#   • Prod: manual workflow_dispatch — same, gated by the `production` environment
+#   • Build: precompiles in-browser-Babel JSX into static minified JS (drops the
+#     ~3 MB Babel download), then generates sitemap.xml/robots.txt. See tools/build.
+#
+# Caller variables consumed (set per client repo; provision.js sets most):
+#   secrets: AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, GH_MODULES_TOKEN,
+#            S3_BUCKET_DEV, S3_BUCKET_PROD, CLOUDFRONT_DISTRIBUTION_ID_DEV, CLOUDFRONT_DISTRIBUTION_ID
+#   vars:    CONTACT_API_ENDPOINT_DEV, CONTACT_API_ENDPOINT_PROD,
+#            SITE_BASE_URL_DEV, SITE_BASE_URL_PROD            (optional — enables sitemap)
+#            ANALYTICS_PROVIDER, ANALYTICS_ID                 (optional — plausible | ga4)
+
+on:
+  workflow_call:
+    inputs:
+      ci_repo:
+        description: Repo holding tools/build (the precompile tool).
+        type: string
+        default: Bpbrinson/website-factory-ci
+      ci_ref:
+        description: Ref/tag of the CI repo to check out for the build tool.
+        type: string
+        default: v1
+
+concurrency:
+  group: deployment-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # ============================================================================
+  # VALIDATION — runs on all triggers
+  # ============================================================================
+  validate:
+    name: Validate Changes
+    runs-on: ubuntu-latest
+    outputs:
+      website-changed: ${{ steps.changed.outputs.website }}
+      terraform-changed: ${{ steps.changed.outputs.terraform }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check what changed
+        id: changed
+        run: |
+          if [ "${{ github.event_name }}" == "workflow_dispatch" ]; then
+            echo "website=true" >> $GITHUB_OUTPUT
+            echo "Manual deployment triggered"
+            if git diff --quiet HEAD~1 HEAD -- infrastructure/terraform/environments/; then
+              echo "terraform=false" >> $GITHUB_OUTPUT
+              echo "No infrastructure changes — skipping Terraform"
+            else
+              echo "terraform=true" >> $GITHUB_OUTPUT
+              echo "Infrastructure files changed"
+            fi
+          else
+            if git diff --quiet HEAD~1 HEAD -- app/website/; then
+              echo "website=false" >> $GITHUB_OUTPUT
+            else
+              echo "website=true" >> $GITHUB_OUTPUT
+              echo "Website files changed"
+            fi
+            if git diff --quiet HEAD~1 HEAD -- infrastructure/terraform/environments/; then
+              echo "terraform=false" >> $GITHUB_OUTPUT
+            else
+              echo "terraform=true" >> $GITHUB_OUTPUT
+              echo "Infrastructure files changed"
+            fi
+          fi
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        if: steps.changed.outputs.terraform == 'true'
+
+      - name: Authenticate git for private modules
+        if: steps.changed.outputs.terraform == 'true'
+        run: |
+          git config --global url."https://x-access-token:${{ secrets.GH_MODULES_TOKEN }}@github.com".insteadOf "https://github.com"
+
+      - name: Validate Terraform (dev)
+        if: steps.changed.outputs.terraform == 'true'
+        run: |
+          cd infrastructure/terraform/environments/dev
+          terraform init -backend=false
+          terraform validate
+          terraform fmt -check || echo "Warning: some files need formatting"
+
+      - name: Validate Terraform (prod)
+        if: steps.changed.outputs.terraform == 'true'
+        run: |
+          cd infrastructure/terraform/environments/prod
+          terraform init -backend=false
+          terraform validate
+          terraform fmt -check || echo "Warning: some files need formatting"
+
+      - name: Validate HTML files
+        if: steps.changed.outputs.website == 'true'
+        run: |
+          for file in app/website/*.html; do
+            [ -f "$file" ] || continue
+            echo "Checking: $file"
+            grep -q "<!DOCTYPE html>" "$file" \
+              && echo "  Valid HTML structure" \
+              || echo "  Warning: missing DOCTYPE"
+          done
+
+  # ============================================================================
+  # DEV — auto on push to main
+  # ============================================================================
+  plan-dev-terraform:
+    name: Plan Dev Terraform
+    runs-on: ubuntu-latest
+    needs: validate
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.validate.outputs.terraform-changed == 'true'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: us-east-1
+      - name: Authenticate git for private modules
+        run: git config --global url."https://x-access-token:${{ secrets.GH_MODULES_TOKEN }}@github.com".insteadOf "https://github.com"
+      - name: Terraform Init (dev)
+        run: cd infrastructure/terraform/environments/dev && terraform init
+      - name: Terraform Plan (dev)
+        run: cd infrastructure/terraform/environments/dev && terraform plan -out=tfplan -lock=false
+      - name: Upload dev plan
+        uses: actions/upload-artifact@v4
+        with:
+          name: dev-tfplan
+          path: |
+            infrastructure/terraform/environments/dev/tfplan
+            infrastructure/terraform/environments/dev/*.zip
+          retention-days: 5
+      - name: Plan summary
+        run: |
+          cd infrastructure/terraform/environments/dev
+          echo "### Dev Terraform Plan" >> $GITHUB_STEP_SUMMARY
+          terraform show -no-color tfplan | grep -E "^  (\+|~|-)" | head -20 >> $GITHUB_STEP_SUMMARY || echo "No changes" >> $GITHUB_STEP_SUMMARY
+
+  apply-dev-terraform:
+    name: Apply Dev Terraform
+    runs-on: ubuntu-latest
+    needs: plan-dev-terraform
+    if: github.event_name == 'push' && needs.plan-dev-terraform.result == 'success'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: us-east-1
+      - name: Authenticate git for private modules
+        run: git config --global url."https://x-access-token:${{ secrets.GH_MODULES_TOKEN }}@github.com".insteadOf "https://github.com"
+      - name: Download dev plan
+        uses: actions/download-artifact@v4
+        with:
+          name: dev-tfplan
+          path: infrastructure/terraform/environments/dev/
+      - name: Terraform Init (dev)
+        run: cd infrastructure/terraform/environments/dev && terraform init
+      - name: Terraform Apply (dev)
+        run: cd infrastructure/terraform/environments/dev && terraform apply -lock=false -auto-approve tfplan
+      - name: Outputs
+        run: |
+          cd infrastructure/terraform/environments/dev
+          echo "### Dev Deployment Complete" >> $GITHUB_STEP_SUMMARY
+          terraform output -json | jq -r 'to_entries[] | "- \(.key): `\(.value.value)`"' >> $GITHUB_STEP_SUMMARY || true
+
+  deploy-dev-website:
+    name: Deploy Website to Dev S3
+    runs-on: ubuntu-latest
+    needs: validate
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.validate.outputs.website-changed == 'true'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: us-east-1
+
+      - name: Generate runtime config.js (dev)
+        run: |
+          cat > app/website/config.js <<EOF
+          window.APP_CONFIG = {
+            contactApiEndpoint: "${{ vars.CONTACT_API_ENDPOINT_DEV }}",
+            analytics: { provider: "${{ vars.ANALYTICS_PROVIDER }}", id: "${{ vars.ANALYTICS_ID }}" }
+          };
+          EOF
+          echo "Generated config.js:" && cat app/website/config.js
+
+      - name: Check out build tool
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.ci_repo }}
+          ref: ${{ inputs.ci_ref }}
+          path: .ci
+
+      - name: Precompile site (drop in-browser Babel) + sitemap
+        env:
+          SITE_BASE_URL: ${{ vars.SITE_BASE_URL_DEV }}
+        run: |
+          npm --prefix .ci/tools/build install --no-audit --no-fund
+          node .ci/tools/build/build-site.js app/website
+
+      - name: Sync website to Dev S3
+        run: |
+          aws s3 sync app/website s3://${{ secrets.S3_BUCKET_DEV }} --delete --exclude "inspiration/*"
+          echo "Files synced to ${{ secrets.S3_BUCKET_DEV }}"
+
+      - name: Set Cache-Control for HTML (no-cache)
+        run: |
+          aws s3 cp app/website/ s3://${{ secrets.S3_BUCKET_DEV }}/ \
+            --recursive --exclude "*" --include "*.html" \
+            --cache-control "no-cache, no-store, must-revalidate"
+
+      - name: Set Cache-Control for static assets (1 year)
+        run: |
+          for ext in css js png jpg jpeg svg webp ico; do
+            aws s3 cp app/website/ s3://${{ secrets.S3_BUCKET_DEV }}/ \
+              --recursive --exclude "*" --include "*.$ext" \
+              --cache-control "public, max-age=31536000, immutable"
+          done
+
+      - name: Override Cache-Control for config.js (no-cache)
+        run: |
+          aws s3 cp app/website/config.js s3://${{ secrets.S3_BUCKET_DEV }}/config.js \
+            --cache-control "no-cache, no-store, must-revalidate" \
+            --content-type "application/javascript"
+
+      - name: Invalidate Dev CloudFront
+        run: |
+          if [ -n "${{ secrets.CLOUDFRONT_DISTRIBUTION_ID_DEV }}" ]; then
+            aws cloudfront create-invalidation --distribution-id ${{ secrets.CLOUDFRONT_DISTRIBUTION_ID_DEV }} --paths "/*"
+            echo "CloudFront cache invalidated"
+          else
+            echo "CLOUDFRONT_DISTRIBUTION_ID_DEV not set — skipping"
+          fi
+
+      - name: Summary
+        run: |
+          echo "### Dev Website Deployment Complete" >> $GITHUB_STEP_SUMMARY
+          echo "- Bucket: \`${{ secrets.S3_BUCKET_DEV }}\`" >> $GITHUB_STEP_SUMMARY
+
+  # ============================================================================
+  # PROD — manual workflow_dispatch only
+  # ============================================================================
+  plan-prod-terraform:
+    name: Plan Prod Terraform
+    runs-on: ubuntu-latest
+    needs: validate
+    if: github.event_name == 'workflow_dispatch' && needs.validate.outputs.terraform-changed == 'true'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: us-east-1
+      - name: Authenticate git for private modules
+        run: git config --global url."https://x-access-token:${{ secrets.GH_MODULES_TOKEN }}@github.com".insteadOf "https://github.com"
+      - name: Terraform Init (prod)
+        run: cd infrastructure/terraform/environments/prod && terraform init
+      - name: Terraform Plan (prod)
+        run: cd infrastructure/terraform/environments/prod && terraform plan -out=tfplan -lock=false
+      - name: Upload prod plan
+        uses: actions/upload-artifact@v4
+        with:
+          name: prod-tfplan
+          path: |
+            infrastructure/terraform/environments/prod/tfplan
+            infrastructure/terraform/environments/prod/*.zip
+          retention-days: 5
+      - name: Plan summary
+        run: |
+          cd infrastructure/terraform/environments/prod
+          echo "### Prod Terraform Plan" >> $GITHUB_STEP_SUMMARY
+          terraform show -no-color tfplan | grep -E "^  (\+|~|-)" >> $GITHUB_STEP_SUMMARY || echo "No changes" >> $GITHUB_STEP_SUMMARY
+
+  apply-prod-terraform:
+    name: Apply Prod Terraform
+    runs-on: ubuntu-latest
+    needs: plan-prod-terraform
+    if: github.event_name == 'workflow_dispatch' && needs.plan-prod-terraform.result == 'success'
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: us-east-1
+      - name: Authenticate git for private modules
+        run: git config --global url."https://x-access-token:${{ secrets.GH_MODULES_TOKEN }}@github.com".insteadOf "https://github.com"
+      - name: Download prod plan
+        uses: actions/download-artifact@v4
+        with:
+          name: prod-tfplan
+          path: infrastructure/terraform/environments/prod/
+      - name: Terraform Init (prod)
+        run: cd infrastructure/terraform/environments/prod && terraform init
+      - name: Terraform Apply (prod)
+        run: cd infrastructure/terraform/environments/prod && terraform apply -lock=false -auto-approve tfplan
+      - name: Outputs
+        run: |
+          cd infrastructure/terraform/environments/prod
+          echo "### Prod Deployment Complete" >> $GITHUB_STEP_SUMMARY
+          terraform output -json | jq -r 'to_entries[] | "- \(.key): `\(.value.value)`"' >> $GITHUB_STEP_SUMMARY || true
+
+  deploy-prod-website:
+    name: Deploy Website to Prod S3
+    runs-on: ubuntu-latest
+    needs: validate
+    if: github.event_name == 'workflow_dispatch' && needs.validate.outputs.website-changed == 'true'
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: us-east-1
+
+      - name: Generate runtime config.js (prod)
+        run: |
+          cat > app/website/config.js <<EOF
+          window.APP_CONFIG = {
+            contactApiEndpoint: "${{ vars.CONTACT_API_ENDPOINT_PROD }}",
+            analytics: { provider: "${{ vars.ANALYTICS_PROVIDER }}", id: "${{ vars.ANALYTICS_ID }}" }
+          };
+          EOF
+          echo "Generated config.js:" && cat app/website/config.js
+
+      - name: Check out build tool
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.ci_repo }}
+          ref: ${{ inputs.ci_ref }}
+          path: .ci
+
+      - name: Precompile site (drop in-browser Babel) + sitemap
+        env:
+          SITE_BASE_URL: ${{ vars.SITE_BASE_URL_PROD }}
+        run: |
+          npm --prefix .ci/tools/build install --no-audit --no-fund
+          node .ci/tools/build/build-site.js app/website
+
+      - name: Sync website to Prod S3
+        run: |
+          aws s3 sync app/website s3://${{ secrets.S3_BUCKET_PROD }} --delete --exclude "inspiration/*"
+          echo "Files synced to ${{ secrets.S3_BUCKET_PROD }}"
+
+      - name: Set Cache-Control for HTML (no-cache)
+        run: |
+          aws s3 cp app/website/ s3://${{ secrets.S3_BUCKET_PROD }}/ \
+            --recursive --exclude "*" --include "*.html" \
+            --cache-control "no-cache, no-store, must-revalidate"
+
+      - name: Set Cache-Control for static assets (1 year)
+        run: |
+          for ext in css js png jpg jpeg svg webp ico; do
+            aws s3 cp app/website/ s3://${{ secrets.S3_BUCKET_PROD }}/ \
+              --recursive --exclude "*" --include "*.$ext" \
+              --cache-control "public, max-age=31536000, immutable"
+          done
+
+      - name: Override Cache-Control for config.js (no-cache)
+        run: |
+          aws s3 cp app/website/config.js s3://${{ secrets.S3_BUCKET_PROD }}/config.js \
+            --cache-control "no-cache, no-store, must-revalidate" \
+            --content-type "application/javascript"
+
+      - name: Invalidate Prod CloudFront
+        run: |
+          if [ -n "${{ secrets.CLOUDFRONT_DISTRIBUTION_ID }}" ]; then
+            aws cloudfront create-invalidation --distribution-id ${{ secrets.CLOUDFRONT_DISTRIBUTION_ID }} --paths "/*"
+            echo "CloudFront cache invalidated"
+          else
+            echo "CLOUDFRONT_DISTRIBUTION_ID not set — skipping"
+          fi
+
+      - name: Deployment Summary
+        run: |
+          echo "### Production Deployment Complete" >> $GITHUB_STEP_SUMMARY
+          echo "- Bucket: \`${{ secrets.S3_BUCKET_PROD }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "- CloudFront cache cleared" >> $GITHUB_STEP_SUMMARY
